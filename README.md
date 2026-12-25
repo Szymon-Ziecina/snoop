@@ -28,21 +28,29 @@ Snoop is developed and tested on Arch-based Linux (CachyOS) with Hyprland 0.57 u
 
 Several monitors, scaling and rotated monitors were tested with virtual monitors. Other browsers and touchscreens should work but are untested.
 
-**Required:** GTK 4.18 or newer, gtk4-layer-shell and Mesa (for `libgbm`). Yandex also needs `curl`.
+**Required:** GTK 4.18 or newer, gtk4-layer-shell and Mesa (for `libgbm`). Yandex also needs `curl`. The ready-made download is for 64-bit Intel and AMD processors and needs glibc 2.39 or newer.
 
 ## Install
 
 ### 1. Dependencies
 
-On Arch, including what is needed to build:
+On Arch:
 
 ```sh
-sudo pacman -S --needed base-devel git rust gtk4 gtk4-layer-shell mesa curl
+sudo pacman -S --needed gtk4 gtk4-layer-shell mesa curl
 ```
 
-Building needs Rust 1.93 or newer.
-
 ### 2. Snoop
+
+**Ready-made:** download the archive from [Releases](https://github.com/Szymon-Ziecina/snoop/releases/latest), then:
+
+```sh
+tar xf snoop-*-x86_64-linux.tar.gz
+cd snoop-*-x86_64-linux
+install -Dm755 -t ~/.local/bin snoop snoop-daemon
+```
+
+**From source,** with Rust 1.93 or newer (on Arch: `sudo pacman -S --needed base-devel git rust`):
 
 ```sh
 git clone https://github.com/Szymon-Ziecina/snoop.git
@@ -78,12 +86,11 @@ To start it right away:
 
 ### Update
 
+Download the new archive, or run `git pull` and `cargo build --release` in the source folder. Stop Snoop, install the new version as above, and start it again:
+
 ```sh
-cd snoop
-git pull
-cargo build --release
 ~/.local/bin/snoop quit
-install -Dm755 -t ~/.local/bin target/release/snoop target/release/snoop-daemon
+# install
 ~/.local/bin/snoop daemon
 ```
 
