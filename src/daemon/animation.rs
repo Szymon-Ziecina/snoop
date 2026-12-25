@@ -12,6 +12,8 @@ pub struct Curve {
 pub const SPATIAL: Curve = Curve { points: [0.38, 1.21, 0.22, 1.00], duration: 500_000 };
 /// For opacity.
 pub const FADE: Curve = Curve { points: [0.20, 0.00, 0.00, 1.00], duration: 600_000 };
+/// For the overlay after a selection.
+pub const QUICK_FADE: Curve = Curve { points: [0.31, 0.94, 0.34, 1.00], duration: 150_000 };
 
 impl Curve {
     fn axis(a: f64, b: f64, s: f64) -> f64 {
@@ -86,7 +88,7 @@ mod tests {
 
     #[test]
     fn curves_start_at_zero_and_end_at_one() {
-        for curve in [SPATIAL, FADE] {
+        for curve in [SPATIAL, FADE, QUICK_FADE] {
             assert_eq!(curve.progress(0.0), 0.0);
             assert_eq!(curve.progress(1.0), 1.0);
             assert!(curve.progress(0.0001).abs() < 0.01 && (curve.progress(0.9999) - 1.0).abs() < 0.01);

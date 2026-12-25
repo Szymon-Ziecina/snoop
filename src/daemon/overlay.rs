@@ -1,5 +1,5 @@
 //! The full-screen widget on each monitor: the frozen picture, the tint and the selection box.
-use crate::animation::{AnimatedValue, FADE, SPATIAL};
+use crate::animation::{AnimatedValue, FADE, QUICK_FADE, SPATIAL};
 use crate::geometry::{Point, Rect};
 use crate::selection::{Selection, Selector, Shape};
 use crate::theme::Theme;
@@ -66,6 +66,12 @@ pub enum Phase {
     Opening,
     Selecting,
     Closing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    Selected,
+    Cancelled,
 }
 
 type Callback<T> = RefCell<Option<Rc<dyn Fn(T)>>>;
@@ -170,8 +176,8 @@ impl Overlay {
         self.start_ticking();
     }
 
-    /// Lets the box grow to the full screen while everything fades out.
-    pub fn close(&self) {
+    /// Fades out. After cancelling, the box grows to the full screen meanwhile.
+    pub fn close(&self, reason: CloseReason) {
         let imp = self.imp();
         if !matches!(imp.phase.get(), Phase::Opening | Phase::Selecting) {
             return;
@@ -179,11 +185,17 @@ impl Overlay {
         self.stop_gap_timer();
         imp.phase.set(Phase::Closing);
         let now = glib::monotonic_time();
-        if let Some(selector) = imp.selector.borrow().as_ref() {
-            imp.area.borrow_mut().animate_to(selector.screen(), now);
-        }
+        let curve = match reason {
+            CloseReason::Selected => QUICK_FADE,
+            CloseReason::Cancelled => {
+                if let Some(selector) = imp.selector.borrow().as_ref() {
+                    imp.area.borrow_mut().animate_to(selector.screen(), now);
+                }
+                FADE
+            }
+        };
         let mut opacity = imp.opacity.get();
-        opacity.animate_to(0.0, FADE, now);
+        opacity.animate_to(0.0, curve, now);
         imp.opacity.set(opacity);
         self.start_ticking();
     }

@@ -3,10 +3,11 @@ use crate::frame::Frame;
 use crate::geometry::Rect;
 use crate::gpu_buffer::{self, DisplayFormats};
 use crate::hyprland::{self, Desktop};
-use crate::overlay::{Overlay, WindowStyle};
+use crate::overlay::{CloseReason, Overlay, WindowStyle};
 use crate::selection::{Selection, Selector};
 use crate::theme::Theme;
-use crate::{capture, hotkey, ipc, preview};
+use crate::upload_page::{self, Engine};
+use crate::{browser, capture, hotkey, ipc, notification};
 use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::{cairo, gdk, gio, glib};
@@ -61,6 +62,7 @@ pub fn run(open: bool) {
         return;
     }
     let _ = std::fs::remove_file(ipc::socket_path());
+    upload_page::remove_leftovers();
     let listener = UnixListener::bind(ipc::socket_path()).expect("cannot open the socket");
     listener.set_nonblocking(true).expect("cannot use the socket");
 
@@ -80,6 +82,7 @@ pub fn run(open: bool) {
         app.warm_up();
     }
     app.main_loop.run();
+    upload_page::remove_leftovers();
     let _ = std::fs::remove_file(ipc::socket_path());
 }
 
@@ -91,6 +94,13 @@ fn watch_file(path: std::path::PathBuf, changed: impl Fn() + 'static) {
         // Dropping the monitor would stop it.
         std::mem::forget(monitor);
     }
+}
+
+/// Opens the browser with a page that uploads the picture.
+fn search(jpeg: &[u8]) -> Result<(), String> {
+    let page = upload_page::create(&Engine::google(), jpeg)
+        .map_err(|error| format!("The picture can't be handed to the browser: {error}"))?;
+    browser::open_file(&page)
 }
 
 impl App {
@@ -116,7 +126,7 @@ impl App {
             self,
             move |_, _, _, _| {
                 app.is_outdated.set(true);
-                app.close();
+                app.cancel();
             }
         ));
         watch_file(
@@ -166,7 +176,7 @@ impl App {
             glib::Propagation::Proceed,
             move |_, key, _, _| {
                 if key == gdk::Key::Escape {
-                    app.close();
+                    app.cancel();
                 }
                 glib::Propagation::Stop
             }
@@ -175,7 +185,7 @@ impl App {
         screen.overlay.connect_cancelled(glib::clone!(
             #[weak(rename_to = app)]
             self,
-            move |()| app.close()
+            move |()| app.cancel()
         ));
         screen.overlay.connect_closed(glib::clone!(
             #[weak(rename_to = app)]
@@ -200,7 +210,7 @@ impl App {
         match self.state.get() {
             State::Idle => self.open(),
             State::Capturing => {}
-            State::Selecting => self.close(),
+            State::Selecting => self.cancel(),
             State::Closing => {
                 self.hide();
                 self.open();
@@ -230,8 +240,8 @@ impl App {
             match frames {
                 Ok(frames) => app.show(frames, &desktop, asked),
                 Err(why) => {
-                    eprintln!("snoop: {why}");
                     app.hide();
+                    notification::show_problem(&why);
                 }
             }
         });
@@ -273,8 +283,12 @@ impl App {
         }
     }
 
+    fn cancel(&self) {
+        self.close(CloseReason::Cancelled);
+    }
+
     /// Starts the closing animation. The desktop can be used again at once.
-    fn close(self: &Rc<Self>) {
+    fn close(&self, reason: CloseReason) {
         if self.state.get() != State::Selecting {
             return;
         }
@@ -285,7 +299,7 @@ impl App {
             if let Some(surface) = screen.window.surface() {
                 surface.set_input_region(Some(&cairo::Region::create()));
             }
-            screen.overlay.close();
+            screen.overlay.close(reason);
         }
     }
 
@@ -298,17 +312,25 @@ impl App {
         self.state.set(State::Idle);
     }
 
+    /// Searches for the selected part.
     fn accept(self: &Rc<Self>, screen: &Screen, selection: Selection) {
         let Some(frame) = screen.frame.take() else { return };
+        let asked = glib::monotonic_time();
         let size = screen.monitor.geometry();
         let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
-        let (width, height) = frame.size();
-        self.close();
+        self.close(CloseReason::Selected);
+        let app = self.clone();
         glib::spawn_future_local(async move {
-            let part = gio::spawn_blocking(move || frame.crop(selection.rect.to_pixels(&area, width, height)));
-            match part.await.unwrap_or_else(|_| Err("The selection can't be read.".into())) {
-                Ok(part) => preview::show(&part, width as f64 / area.width),
-                Err(why) => eprintln!("snoop: {why}"),
+            let encode = move || {
+                let (width, height) = frame.size();
+                frame.crop(selection.rect.to_pixels(&area, width, height))?.to_jpeg()
+            };
+            let picture = gio::spawn_blocking(encode).await;
+            let picture = picture.unwrap_or_else(|_| Err("The selection can't be read.".into()));
+            app.trace("encoded", asked);
+            match picture.and_then(|jpeg| search(&jpeg)) {
+                Ok(()) => app.trace("browser started", asked),
+                Err(why) => notification::show_problem(&why),
             }
         });
     }

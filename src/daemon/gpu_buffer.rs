@@ -113,8 +113,11 @@ impl GpuBuffer {
     pub fn read(&self, area: PixelRect) -> std::io::Result<Vec<u8>> {
         let PixelRect { x, y, width, height } = area;
         self.buffer.map(x as u32, y as u32, width as u32, height as u32, |mapped| {
-            let rows = mapped.buffer().chunks(mapped.stride() as usize).take(height);
-            rows.flat_map(|row| &row[..width * 4]).copied().collect()
+            let mut pixels = Vec::with_capacity(width * height * 4);
+            for row in mapped.buffer().chunks(mapped.stride() as usize).take(height) {
+                pixels.extend_from_slice(&row[..width * 4]);
+            }
+            pixels
         })
     }
 }

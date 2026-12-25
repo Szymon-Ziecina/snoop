@@ -2,8 +2,10 @@
 use crate::geometry::PixelRect;
 use crate::gpu_buffer::GpuBuffer;
 use gbm::Format;
+use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
+use jpeg_encoder::{ColorType, Encoder};
 use std::sync::Arc;
 
 const BYTES_PER_PIXEL: usize = 4;
@@ -93,7 +95,54 @@ fn reduce_depth(pixels: &[u8]) -> glib::Bytes {
     glib::Bytes::from_owned(pixels.as_chunks::<4>().0.iter().flat_map(reduce).collect::<Vec<u8>>())
 }
 
+/// The longest side of an uploaded picture, in pixels. More doesn't improve the results.
+const UPLOAD_SIZE: f64 = 1600.0;
+const JPEG_QUALITY: u8 = 90;
+
 impl Image {
+    /// Encodes the picture for an upload and makes it smaller if necessary.
+    pub fn to_jpeg(&self) -> Result<Vec<u8>, String> {
+        let factor = UPLOAD_SIZE / self.width.max(self.height) as f64;
+        let (rgb, width, height) = if factor < 1.0 {
+            self.scaled_rgb(factor).ok_or("There isn't enough memory for the picture.")?
+        } else {
+            (self.to_rgb(), self.width, self.height)
+        };
+        let mut jpeg = Vec::new();
+        Encoder::new(&mut jpeg, JPEG_QUALITY)
+            .encode(&rgb, width as u16, height as u16, ColorType::Rgb)
+            .map_err(|error| format!("The picture can't be encoded: {error}"))?;
+        Ok(jpeg)
+    }
+
+    fn scaled_rgb(&self, factor: f64) -> Option<(Vec<u8>, usize, usize)> {
+        let resized = |length: usize| ((length as f64 * factor).round() as usize).max(1);
+        let (width, height) = (resized(self.width), resized(self.height));
+        let pixels = glib::Bytes::from_owned(self.to_rgb());
+        let (from_width, from_height) = (self.width as i32, self.height as i32);
+        let picture = Pixbuf::from_bytes(&pixels, Colorspace::Rgb, false, 8, from_width, from_height, from_width * 3)
+            .scale_simple(width as i32, height as i32, InterpType::Bilinear)?;
+        // The rows of the scaled picture may be padded.
+        let bytes = picture.read_pixel_bytes();
+        let rows = bytes.chunks(picture.rowstride() as usize).take(height);
+        Some((rows.flat_map(|row| &row[..width * 3]).copied().collect(), width, height))
+    }
+
+    fn to_rgb(&self) -> Vec<u8> {
+        let mut rgb = vec![0; self.width * self.height * 3];
+        let rows = self.pixels.chunks(self.stride).zip(rgb.chunks_exact_mut(self.width * 3));
+        for (from, to) in rows {
+            let from = from.as_chunks::<BYTES_PER_PIXEL>().0;
+            for (&[a, b, c, _], pixel) in from.iter().zip(to.as_chunks_mut::<3>().0) {
+                *pixel = match self.format {
+                    PixelFormat::Bgrx => [c, b, a],
+                    PixelFormat::Rgbx => [a, b, c],
+                };
+            }
+        }
+        rgb
+    }
+
     /// Wraps the pixels without copying them.
     pub fn to_texture(&self) -> gdk::Texture {
         let format = match self.format {
@@ -142,6 +191,21 @@ mod tests {
         let part = image.crop(PixelRect { x: 1, y: 0, width: 2, height: 2 });
         assert_eq!(part.pixels.iter().step_by(4).copied().collect::<Vec<_>>(), [1, 2, 5, 6]);
         assert_eq!((part.width, part.height, part.stride), (2, 2, 8));
+    }
+
+    #[test]
+    fn uploads_are_small_jpeg_files_with_the_right_colours() {
+        let (width, height) = (3200, 200);
+        let pixels = glib::Bytes::from_owned([0, 0, 255, 0].repeat(width * height)); // red
+        let image = Image { pixels, width, height, stride: width * 4, format: PixelFormat::Bgrx };
+        let jpeg = glib::Bytes::from_owned(image.to_jpeg().unwrap());
+        let loaded = gdk::Texture::from_bytes(&jpeg).unwrap();
+        assert_eq!((loaded.width(), loaded.height()), (1600, 100));
+        assert_eq!(&jpeg[..3], [0xff, 0xd8, 0xff]);
+        let mut downloaded = vec![0; 1600 * 100 * 4];
+        loaded.download(&mut downloaded, 1600 * 4);
+        let [blue, green, red, _] = downloaded.as_chunks::<4>().0[0];
+        assert!(red > 250 && green < 5 && blue < 5);
     }
 
     #[test]

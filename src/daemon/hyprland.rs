@@ -32,6 +32,31 @@ pub fn request_json(command: &str) -> Result<Value, String> {
     serde_json::from_str(&request(&format!("j/{command}"))?).map_err(|_| "Hyprland's reply isn't readable".into())
 }
 
+/// Finds the most recently used window with one of the given classes and returns its address.
+pub fn find_window(classes: &[String]) -> Option<String> {
+    find_window_in(&request_json("clients").ok()?, classes)
+}
+
+fn find_window_in(clients: &Value, classes: &[String]) -> Option<String> {
+    let is_wanted = |client: &&Value| {
+        let class = client["class"].as_str().unwrap_or("");
+        client["mapped"] == true && classes.iter().any(|wanted| wanted.eq_ignore_ascii_case(class))
+    };
+    let windows = clients.as_array()?.iter().filter(is_wanted);
+    let window = windows.min_by_key(|client| client["focusHistoryID"].as_i64().unwrap_or(i64::MAX))?;
+    window["address"].as_str().map(String::from)
+}
+
+/// Focuses a window and shows its workspace.
+pub fn focus_window(address: &str) -> Result<(), String> {
+    // The first command is for a Lua configuration, the second for `hyprland.conf`.
+    let reply = request(&format!("/eval hl.dispatch(hl.dsp.focus({{ window = \"address:{address}\" }}))"))?;
+    if reply == "ok" || request(&format!("/dispatch focuswindow address:{address}"))? == "ok" {
+        return Ok(());
+    }
+    Err(format!("Hyprland can't show the browser window: {reply}"))
+}
+
 /// The state of the desktop at one moment.
 #[derive(Debug, Default)]
 pub struct Desktop {
@@ -168,6 +193,14 @@ mod tests {
         let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         assert_eq!(desktop.pointer_on("DP-2", screen), Some(Point::new(20.0, 50.0)));
         assert_eq!(desktop.pointer_on("DP-1", screen), None);
+    }
+
+    #[test]
+    fn finds_the_last_used_browser_window() {
+        let window = |class: &str, address: &str, last_used: i32| json!({"class": class, "address": address, "focusHistoryID": last_used, "mapped": true});
+        let clients = json!([window("Firefox", "0x1", 4), window("foot", "0x2", 0), window("firefox", "0x3", 2)]);
+        assert_eq!(find_window_in(&clients, &["firefox".into()]).as_deref(), Some("0x3"));
+        assert_eq!(find_window_in(&clients, &["chromium".into()]), None);
     }
 
     #[test]
