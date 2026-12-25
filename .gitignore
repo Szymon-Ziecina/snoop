@@ -1,0 +1,5 @@
+target/
+
+# Notes for the assistant, kept only on this laptop
+/CLAUDE.md
+/PROMPT.md
