@@ -1,0 +1,411 @@
+//! Application state: one overlay window per monitor, the client's commands and the desktop's events.
+use crate::frame::Frame;
+use crate::geometry::Rect;
+use crate::gpu_buffer::{self, DisplayFormats};
+use crate::hyprland::{self, Desktop};
+use crate::overlay::{Overlay, WindowStyle};
+use crate::selection::{Selection, Selector};
+use crate::theme::Theme;
+use crate::{capture, hotkey, ipc, preview};
+use glib::ControlFlow;
+use gtk4::prelude::*;
+use gtk4::{cairo, gdk, gio, glib};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::rc::Rc;
+use std::time::Duration;
+
+const DEFAULT_KEY: &str = "SUPER + SHIFT + F";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    /// The screen is being captured.
+    Capturing,
+    Selecting,
+    /// The closing animation is running.
+    Closing,
+}
+
+/// The overlay on one monitor.
+struct Screen {
+    /// The monitor's name, such as `DP-1`.
+    name: String,
+    monitor: gdk::Monitor,
+    window: gtk4::Window,
+    overlay: Overlay,
+    frame: RefCell<Option<Frame>>,
+}
+
+struct App {
+    main_loop: glib::MainLoop,
+    state: Cell<State>,
+    screens: RefCell<Vec<Rc<Screen>>>,
+    monitors: gio::ListModel,
+    displayable: DisplayFormats,
+    /// Monitors were added or removed while the overlay was open.
+    is_outdated: Cell<bool>,
+    is_tracing: bool,
+}
+
+pub fn run(open: bool) {
+    // Only one daemon per session. The lock is held until the process exits.
+    let lock = std::fs::File::create(ipc::runtime_dir().join("snoop.lock")).expect("cannot create the lock file");
+    if lock.try_lock().is_err() {
+        if open {
+            ipc::send("toggle");
+        }
+        return;
+    }
+    let _ = std::fs::remove_file(ipc::socket_path());
+    let listener = UnixListener::bind(ipc::socket_path()).expect("cannot open the socket");
+    listener.set_nonblocking(true).expect("cannot use the socket");
+
+    if let Err(error) = gtk4::init() {
+        eprintln!("snoop: no display: {error}");
+        std::process::exit(1);
+    }
+    let app = App::new();
+    app.create_screens();
+    app.connect_signals();
+    app.watch_hyprland();
+    app.bind_key();
+    app.listen(listener);
+    if open {
+        app.open();
+    } else {
+        app.warm_up();
+    }
+    app.main_loop.run();
+    let _ = std::fs::remove_file(ipc::socket_path());
+}
+
+/// Calls `changed` whenever the file is modified, for the lifetime of the process.
+fn watch_file(path: std::path::PathBuf, changed: impl Fn() + 'static) {
+    let file = gio::File::for_path(path);
+    if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+        monitor.connect_changed(move |_, _, _, _| changed());
+        // Dropping the monitor would stop it.
+        std::mem::forget(monitor);
+    }
+}
+
+impl App {
+    fn new() -> Rc<Self> {
+        let css = gtk4::CssProvider::new();
+        css.load_from_string("window.snoop { background: none; }");
+        let display = gdk::Display::default().expect("no display");
+        gtk4::style_context_add_provider_for_display(&display, &css, gtk4::STYLE_PROVIDER_PRIORITY_USER + 1);
+        Rc::new(Self {
+            main_loop: glib::MainLoop::new(None, false),
+            state: Cell::new(State::Idle),
+            screens: RefCell::default(),
+            monitors: display.monitors(),
+            displayable: gpu_buffer::display_formats(&display),
+            is_outdated: Cell::default(),
+            is_tracing: std::env::var_os("SNOOP_TRACE").is_some(),
+        })
+    }
+
+    fn connect_signals(self: &Rc<Self>) {
+        self.monitors.connect_items_changed(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |_, _, _, _| {
+                app.is_outdated.set(true);
+                app.close();
+            }
+        ));
+        watch_file(
+            Theme::path(),
+            glib::clone!(
+                #[weak(rename_to = app)]
+                self,
+                move || {
+                    if let Some(theme) = Theme::load() {
+                        app.screens.borrow().iter().for_each(|screen| screen.overlay.set_theme(theme));
+                    }
+                }
+            ),
+        );
+    }
+
+    fn create_screens(self: &Rc<Self>) {
+        for screen in self.screens.take() {
+            screen.window.destroy();
+        }
+        self.is_outdated.set(false);
+        let monitors = self.monitors.iter::<gdk::Monitor>().filter_map(Result::ok);
+        let screens = monitors.filter_map(|monitor| self.create_screen(monitor)).collect();
+        self.screens.replace(screens);
+    }
+
+    fn create_screen(self: &Rc<Self>, monitor: gdk::Monitor) -> Option<Rc<Screen>> {
+        let name = monitor.connector()?.to_string();
+        let overlay = Overlay::new(Theme::load().unwrap_or_default());
+        let window = gtk4::Window::builder().child(&overlay).decorated(false).build();
+        window.set_css_classes(&["snoop"]);
+        window.init_layer_shell();
+        window.set_namespace(Some("snoop"));
+        window.set_layer(Layer::Overlay);
+        window.set_monitor(Some(&monitor));
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            window.set_anchor(edge, true);
+        }
+        window.set_exclusive_zone(-1); // cover the panels
+
+        let screen = Rc::new(Screen { name, monitor, window, overlay, frame: RefCell::default() });
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    app.close();
+                }
+                glib::Propagation::Stop
+            }
+        ));
+        screen.window.add_controller(keys);
+        screen.overlay.connect_cancelled(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |()| app.close()
+        ));
+        screen.overlay.connect_closed(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move |()| {
+                if app.state.get() == State::Closing {
+                    app.hide();
+                }
+            }
+        ));
+        screen.overlay.connect_selected(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            #[weak]
+            screen,
+            move |selection| app.accept(&screen, selection)
+        ));
+        Some(screen)
+    }
+
+    fn toggle(self: &Rc<Self>) {
+        match self.state.get() {
+            State::Idle => self.open(),
+            State::Capturing => {}
+            State::Selecting => self.close(),
+            State::Closing => {
+                self.hide();
+                self.open();
+            }
+        }
+    }
+
+    /// Captures all monitors, then shows the overlay with the frozen pictures.
+    ///
+    /// The windows are mapped during the capture to save time. They are empty until then, so they aren't in the picture.
+    fn open(self: &Rc<Self>) {
+        let asked = glib::monotonic_time();
+        self.state.set(State::Capturing);
+        if self.is_outdated.get() {
+            self.create_screens();
+        }
+        // Makes sure that an earlier overlay has left the screen.
+        gdk::Display::default().expect("no display").sync();
+        let displayable = self.displayable.clone();
+        let frames = gio::spawn_blocking(move || capture::capture_monitors(displayable));
+        self.map_empty_windows();
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let desktop = Desktop::load();
+            let frames = frames.await.unwrap_or_else(|_| Err("The screen couldn't be captured.".into()));
+            app.trace("captured", asked);
+            match frames {
+                Ok(frames) => app.show(frames, &desktop, asked),
+                Err(why) => {
+                    eprintln!("snoop: {why}");
+                    app.hide();
+                }
+            }
+        });
+    }
+
+    fn show(self: &Rc<Self>, frames: Vec<(String, Frame)>, desktop: &Desktop, asked: i64) {
+        let screens = self.screens.borrow().clone();
+        for (name, frame) in frames {
+            let Some(screen) = screens.iter().find(|screen| screen.name == name) else { continue };
+            let size = screen.monitor.geometry();
+            let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
+            let selector = Selector::new(area, desktop.windows_on(&name), desktop.pointer_on(&name, area));
+            let style = WindowStyle {
+                border_width: desktop.border_width,
+                rounding: desktop.rounding,
+                scale: frame.size().0 as f64 / area.width,
+            };
+            let texture = match frame.to_texture() {
+                Ok(texture) => texture,
+                Err(error) => {
+                    eprintln!("snoop: the picture of {name} can't be shown: {error}");
+                    continue;
+                }
+            };
+            screen.overlay.open(texture, selector, style);
+            screen.frame.replace(Some(frame));
+            screen.window.set_keyboard_mode(KeyboardMode::Exclusive);
+            if let Some(surface) = screen.window.surface() {
+                let everything = cairo::RectangleInt::new(0, 0, size.width(), size.height());
+                surface.set_input_region(Some(&cairo::Region::create_rectangle(&everything)));
+            }
+            if self.is_tracing {
+                self.trace_frames(&screen.window, asked);
+            }
+        }
+        self.state.set(State::Selecting);
+        if screens.iter().all(|screen| screen.frame.borrow().is_none()) {
+            self.hide();
+        }
+    }
+
+    /// Starts the closing animation. The desktop can be used again at once.
+    fn close(self: &Rc<Self>) {
+        if self.state.get() != State::Selecting {
+            return;
+        }
+        self.state.set(State::Closing);
+        for screen in self.screens.borrow().iter() {
+            screen.frame.take();
+            screen.window.set_keyboard_mode(KeyboardMode::None);
+            if let Some(surface) = screen.window.surface() {
+                surface.set_input_region(Some(&cairo::Region::create()));
+            }
+            screen.overlay.close();
+        }
+    }
+
+    /// Removes the overlay immediately.
+    fn hide(&self) {
+        for screen in self.screens.borrow().iter() {
+            screen.overlay.reset();
+            screen.window.set_visible(false);
+        }
+        self.state.set(State::Idle);
+    }
+
+    fn accept(self: &Rc<Self>, screen: &Screen, selection: Selection) {
+        let Some(frame) = screen.frame.take() else { return };
+        let size = screen.monitor.geometry();
+        let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
+        let (width, height) = frame.size();
+        self.close();
+        glib::spawn_future_local(async move {
+            let part = gio::spawn_blocking(move || frame.crop(selection.rect.to_pixels(&area, width, height)));
+            match part.await.unwrap_or_else(|_| Err("The selection can't be read.".into())) {
+                Ok(part) => preview::show(&part, width as f64 / area.width),
+                Err(why) => eprintln!("snoop: {why}"),
+            }
+        });
+    }
+
+    /// Puts empty windows on the screen that don't react to the pointer or the keyboard.
+    fn map_empty_windows(&self) {
+        for screen in self.screens.borrow().iter() {
+            screen.window.set_keyboard_mode(KeyboardMode::None);
+            screen.window.set_visible(true);
+            if let Some(surface) = screen.window.surface() {
+                surface.set_input_region(Some(&cairo::Region::create()));
+            }
+        }
+    }
+
+    /// Maps the windows once, so that the first real opening doesn't include the initialisation cost.
+    fn warm_up(self: &Rc<Self>) {
+        self.map_empty_windows();
+        let app = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            if app.state.get() == State::Idle {
+                app.hide();
+            }
+        });
+    }
+
+    fn bind_key(&self) {
+        if let Err(why) = hotkey::apply(DEFAULT_KEY) {
+            eprintln!("snoop: {why}");
+        }
+    }
+
+    /// Registers the key again after Hyprland has reloaded its settings.
+    fn watch_hyprland(self: &Rc<Self>) {
+        let Some(dir) = hyprland::runtime_dir() else { return };
+        let Ok(stream) = UnixStream::connect(dir.join(".socket2.sock")) else { return };
+        let mut reader = BufReader::new(stream);
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                let next = gio::spawn_blocking(move || {
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).is_ok_and(|length| length > 0) {
+                        if line.starts_with("configreloaded>>") {
+                            return Some(reader);
+                        }
+                        line.clear();
+                    }
+                    None
+                });
+                let Ok(Some(again)) = next.await else { return };
+                reader = again;
+                app.bind_key();
+            }
+        });
+    }
+
+    /// Handles commands from the client.
+    fn listen(self: &Rc<Self>, listener: UnixListener) {
+        let app = self.clone();
+        glib_unix::unix_fd_add_local(listener.as_raw_fd(), glib::IOCondition::IN, move |_, _| {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut command = String::new();
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.take(64).read_to_string(&mut command);
+                match command.trim() {
+                    "toggle" => app.toggle(),
+                    "quit" => app.main_loop.quit(),
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue
+        });
+    }
+
+    /// Logs how long ago the key was pressed. Enabled with the `SNOOP_TRACE` environment variable.
+    fn trace(&self, what: &str, asked: i64) {
+        if self.is_tracing {
+            eprintln!("{what} after {:.1} ms", (glib::monotonic_time() - asked) as f64 / 1000.0);
+        }
+    }
+
+    fn trace_frames(self: &Rc<Self>, window: &gtk4::Window, asked: i64) {
+        let Some(clock) = window.frame_clock() else { return };
+        let count = Cell::new(0);
+        let handler = Rc::new(Cell::new(None));
+        let own_handler = handler.clone();
+        let app = self.clone();
+        handler.set(Some(clock.connect_after_paint(move |clock| {
+            count.set(count.get() + 1);
+            app.trace(&format!("frame {} painted", count.get()), asked);
+            if count.get() == 60
+                && let Some(handler) = own_handler.take()
+            {
+                clock.disconnect(handler);
+            }
+        })));
+    }
+}
