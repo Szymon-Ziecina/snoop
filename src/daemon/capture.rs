@@ -63,12 +63,12 @@ impl Drop for SharedMemory {
     }
 }
 
-/// A picture on its way.
+/// The capture of one monitor.
 struct Shot {
     output: WlOutput,
     name: String,
     transform: Transform,
-    layout: Option<Layout>,
+    shared_layout: Option<SharedLayout>,
     gpu_layout: Option<GpuLayout>,
     storage: Option<Storage>,
     upside_down: bool,
@@ -76,7 +76,7 @@ struct Shot {
 }
 
 #[derive(Clone, Copy)]
-struct Layout {
+struct SharedLayout {
     format: wl_shm::Format,
     width: u32,
     height: u32,
@@ -120,12 +120,16 @@ type NamedFrames = Vec<(String, Frame)>;
 
 /// Returns the frames with the names of their monitors, such as `DP-1`. A monitor that can't be captured is left out.
 pub fn capture_monitors(displayable: DisplayFormats) -> Result<NamedFrames, String> {
+    let mut frames = Vec::new();
+    let mut is_complete = false;
     if !displayable.is_empty()
-        && let Ok((frames, true)) = capture(Some(displayable))
+        && let Ok(result) = capture(Some(displayable))
     {
-        return Ok(frames);
+        (frames, is_complete) = result;
     }
-    let (frames, _) = capture(None)?;
+    if !is_complete {
+        (frames, _) = capture(None)?;
+    }
     if frames.is_empty() { Err("The screen couldn't be captured.".into()) } else { Ok(frames) }
 }
 
@@ -153,7 +157,7 @@ fn capture(displayable: Option<DisplayFormats>) -> Result<(NamedFrames, bool), S
         output: globals.registry().bind(global.name, global.version.min(4), &handle, index),
         name: String::new(),
         transform: Transform::Normal,
-        layout: None,
+        shared_layout: None,
         gpu_layout: None,
         storage: None,
         upside_down: false,
@@ -199,7 +203,7 @@ impl Shot {
     fn finish(self) -> Option<(String, Frame)> {
         let frame = match self.storage.filter(|_| self.state == ShotState::Ready)? {
             Storage::Shared(memory) => {
-                let layout = self.layout?;
+                let layout = self.shared_layout?;
                 let (pixels, format) = to_supported_format(memory, fourcc(layout.format)?)?;
                 let (width, height) = (layout.width as usize, layout.height as usize);
                 Frame::Memory(Image { pixels, width, height, stride: layout.stride as usize, format })
@@ -248,7 +252,7 @@ impl Shot {
     }
 
     fn create_shared_buffer(&mut self, shm: &WlShm, handle: &QueueHandle<Capture>) -> Option<WlBuffer> {
-        let Layout { format, width, height, stride } = self.layout?;
+        let SharedLayout { format, width, height, stride } = self.shared_layout?;
         let length = stride as usize * height as usize;
         let file = memfd_create("snoop-frame", MemfdFlags::CLOEXEC).ok()?;
         ftruncate(&file, length as u64).ok()?;
@@ -316,7 +320,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for Capture {
         let Some(shot) = capture.shots.get_mut(*index) else { return };
         match event {
             Event::Buffer { format: WEnum::Value(format), width, height, stride } => {
-                shot.layout = Some(Layout { format, width, height, stride });
+                shot.shared_layout = Some(SharedLayout { format, width, height, stride });
             }
             Event::LinuxDmabuf { format, width, height } => {
                 shot.gpu_layout = Some(GpuLayout { fourcc: format, width, height });

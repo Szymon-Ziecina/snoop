@@ -43,6 +43,14 @@ struct Screen {
     frame: RefCell<Option<Frame>>,
 }
 
+impl Screen {
+    /// The size of the monitor in logical units, starting at 0, 0.
+    fn area(&self) -> Rect {
+        let size = self.monitor.geometry();
+        Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()))
+    }
+}
+
 struct App {
     main_loop: glib::MainLoop,
     state: Cell<State>,
@@ -313,8 +321,7 @@ impl App {
         let screens = self.screens.borrow().clone();
         for (name, frame) in frames {
             let Some(screen) = screens.iter().find(|screen| screen.name == name) else { continue };
-            let size = screen.monitor.geometry();
-            let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
+            let area = screen.area();
             let selector = Selector::new(area, desktop.windows_on(&name), desktop.pointer_on(&name, area));
             let style = WindowStyle {
                 border_width: desktop.border_width,
@@ -332,7 +339,7 @@ impl App {
             screen.frame.replace(Some(frame));
             screen.window.set_keyboard_mode(KeyboardMode::Exclusive);
             if let Some(surface) = screen.window.surface() {
-                let everything = cairo::RectangleInt::new(0, 0, size.width(), size.height());
+                let everything = cairo::RectangleInt::new(0, 0, area.width as i32, area.height as i32);
                 surface.set_input_region(Some(&cairo::Region::create_rectangle(&everything)));
             }
             if self.is_tracing {
@@ -379,8 +386,7 @@ impl App {
         let Some(frame) = screen.frame.take() else { return };
         let Some(engine) = self.config.borrow().as_ref().map(|config| config.engine.clone()) else { return };
         let asked = glib::monotonic_time();
-        let size = screen.monitor.geometry();
-        let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
+        let area = screen.area();
         self.close(CloseReason::Selected);
         let app = self.clone();
         glib::spawn_future_local(async move {

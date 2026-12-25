@@ -2,7 +2,11 @@
 name = "snoop"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.93"
 description = "Select a part of the screen and look it up with a reverse image search"
+repository = "https://github.com/Szymon-Ziecina/snoop"
+license = "MIT"
+readme = "README.md"
 publish = false
 
 [[bin]]
@@ -28,8 +32,7 @@ wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true
 panic = "abort"
 
