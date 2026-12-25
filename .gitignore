@@ -1,6 +1,7 @@
 target/
 
-# Notes for the assistant, kept only on this laptop
+# Local development files
+/.claude/
+/notes/
 /CLAUDE.md
 /PROMPT.md
-/.claude/
