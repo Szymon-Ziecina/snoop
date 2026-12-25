@@ -77,7 +77,6 @@ impl Hotkey {
 }
 
 /// Returns the combination in its usual spelling, or `None` if it isn't usable. `none` stands for no binding.
-#[cfg(test)]
 pub fn normalise(text: &str) -> Option<String> {
     if text.trim().eq_ignore_ascii_case("none") {
         return Some("none".into());
@@ -102,7 +101,10 @@ fn check_free(wanted: &Hotkey, bindings: &[Value]) -> Result<(), String> {
         !is_ours(b) && b["submap"].as_str().unwrap_or("").is_empty() && Hotkey::from_binding(b).as_ref() == Some(wanted)
     };
     match bindings.iter().find(taken) {
-        Some(_) => Err(format!("{} already does something else. Choose another combination.", wanted.to_lua())),
+        Some(_) => Err(format!(
+            "{} already does something else. Set key in config.toml to another combination.",
+            wanted.to_lua()
+        )),
         None => Ok(()),
     }
 }

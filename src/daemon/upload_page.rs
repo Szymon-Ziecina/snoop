@@ -1,6 +1,7 @@
 //! A local web page that hands the picture to a search site.
 //!
 //! The browser submits it like a normal upload form, so the site sees the user's usual browser and cookies.
+use crate::engine::{Encoding, Form};
 use crate::ipc;
 use gtk4::glib;
 use std::fs::{File, OpenOptions};
@@ -8,26 +9,6 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// A site that accepts a picture as a file in a form.
-#[derive(Clone, Debug)]
-pub struct Engine {
-    /// Shown to the user.
-    pub name: String,
-    pub address: String,
-    /// The name of the form's file field.
-    pub field: String,
-}
-
-impl Engine {
-    pub fn google() -> Self {
-        Self {
-            name: "Google".into(),
-            address: "https://lens.google.com/v3/upload?ep=ccm&s=4".into(),
-            field: "encoded_image".into(),
-        }
-    }
-}
 
 const FILE_PREFIX: &str = "snoop-upload-";
 /// The browser reads the page once. This leaves it enough time to start.
@@ -44,35 +25,44 @@ const TEMPLATE: &str = r#"<!DOCTYPE html>
 </style>
 <p>Searching with {name}…</p>
 <form method="post" enctype="multipart/form-data" action="{address}" hidden>
-  <input type="file" name="{field}">
+  {input}
 </form>
 <script>
-  const bytes = Uint8Array.from(atob("{data}"), character => character.charCodeAt(0));
-  const transfer = new DataTransfer();
-  transfer.items.add(new File([bytes], "image.jpg", { type: "image/jpeg" }));
-  document.querySelector("input").files = transfer.files;
+  {script}
   document.querySelector("form").submit();
 </script>
 </html>
 "#;
 
+/// Puts the picture into the file field, which a page can't fill in directly.
+const FILE_SCRIPT: &str = r#"const bytes = Uint8Array.from(atob("{data}"), character => character.charCodeAt(0));
+  const transfer = new DataTransfer();
+  transfer.items.add(new File([bytes], "image.jpg", { type: "image/jpeg" }));
+  document.querySelector("input").files = transfer.files;"#;
+
 fn escape(text: &str) -> String {
     glib::markup_escape_text(text).into()
 }
 
-fn html(engine: &Engine, jpeg: &[u8]) -> String {
+fn html(name: &str, form: &Form, jpeg: &[u8]) -> String {
+    let data = glib::base64_encode(jpeg);
+    let field = escape(&form.field);
+    let (input, script) = match form.encoding {
+        Encoding::File => (format!(r#"<input type="file" name="{field}">"#), FILE_SCRIPT.replace("{data}", &data)),
+        Encoding::Base64 => (format!(r#"<input type="hidden" name="{field}" value="{data}">"#), String::new()),
+    };
     TEMPLATE
-        .replace("{name}", &escape(&engine.name))
-        .replace("{address}", &escape(&engine.address))
-        .replace("{field}", &escape(&engine.field))
-        .replace("{data}", &glib::base64_encode(jpeg))
+        .replace("{script}", &script)
+        .replace("{input}", &input)
+        .replace("{address}", &escape(&form.address))
+        .replace("{name}", &escape(name))
 }
 
 /// Writes the page to a file that only the user can read, and deletes it after a short time.
-pub fn create(engine: &Engine, jpeg: &[u8]) -> std::io::Result<PathBuf> {
+pub fn create(name: &str, form: &Form, jpeg: &[u8]) -> std::io::Result<PathBuf> {
     let path = ipc::runtime_dir().join(format!("{FILE_PREFIX}{}.html", glib::uuid_string_random()));
     let mut file: File = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-    let result = file.write_all(html(engine, jpeg).as_bytes());
+    let result = file.write_all(html(name, form, jpeg).as_bytes());
     let created = path.clone();
     glib::timeout_add_once(PAGE_LIFETIME, move || {
         let _ = std::fs::remove_file(created);
@@ -94,19 +84,29 @@ pub fn remove_leftovers() {
 mod tests {
     use super::*;
 
+    fn form(address: &str, field: &str, encoding: Encoding) -> Form {
+        Form { address: address.into(), field: field.into(), encoding }
+    }
+
     #[test]
-    fn the_page_contains_the_form() {
-        let page = html(&Engine::google(), b"picture");
-        assert!(page.contains(r#"action="https://lens.google.com/v3/upload?ep=ccm&amp;s=4""#));
-        assert!(page.contains(r#"<input type="file" name="encoded_image">"#));
+    fn files_are_put_into_the_file_field() {
+        let page = html("Example", &form("https://example.com/up?a=1&b=2", "image", Encoding::File), b"picture");
+        assert!(page.contains(r#"action="https://example.com/up?a=1&amp;b=2""#));
+        assert!(page.contains(r#"<input type="file" name="image">"#));
         assert!(page.contains(r#"atob("cGljdHVyZQ==")"#));
-        assert!(page.contains("<title>Searching with Google…</title>"));
+        assert!(page.contains("<title>Searching with Example…</title>"));
+    }
+
+    #[test]
+    fn base64_is_sent_as_text() {
+        let page = html("Example", &form("https://example.com", "image", Encoding::Base64), b"picture");
+        assert!(page.contains(r#"<input type="hidden" name="image" value="cGljdHVyZQ==">"#));
+        assert!(!page.contains("DataTransfer"));
     }
 
     #[test]
     fn values_cannot_add_markup() {
-        let engine = Engine { name: "<script>".into(), address: "https://a/\"><b>".into(), field: "\"x".into() };
-        let page = html(&engine, b"");
+        let page = html("<script>", &form("https://a/\"><b>", "\"x", Encoding::File), b"");
         assert!(!page.contains("<b>") && !page.contains("Searching with <script>"));
         assert!(page.contains(r#"name="&quot;x""#));
     }

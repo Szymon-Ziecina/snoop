@@ -4,6 +4,8 @@ mod animation;
 mod app;
 mod browser;
 mod capture;
+mod config;
+mod engine;
 mod frame;
 mod geometry;
 mod gpu_buffer;
@@ -16,6 +18,7 @@ mod overlay;
 mod selection;
 mod theme;
 mod upload_page;
+mod yandex;
 
 fn main() {
     app::run(std::env::args().any(|argument| argument == "--open"));

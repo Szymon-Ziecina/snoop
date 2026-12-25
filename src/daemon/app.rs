@@ -1,4 +1,6 @@
 //! Application state: one overlay window per monitor, the client's commands and the desktop's events.
+use crate::config::{self, Config};
+use crate::engine::{Engine, Upload};
 use crate::frame::Frame;
 use crate::geometry::Rect;
 use crate::gpu_buffer::{self, DisplayFormats};
@@ -6,8 +8,7 @@ use crate::hyprland::{self, Desktop};
 use crate::overlay::{CloseReason, Overlay, WindowStyle};
 use crate::selection::{Selection, Selector};
 use crate::theme::Theme;
-use crate::upload_page::{self, Engine};
-use crate::{browser, capture, hotkey, ipc, notification};
+use crate::{browser, capture, hotkey, ipc, notification, upload_page, yandex};
 use glib::ControlFlow;
 use gtk4::prelude::*;
 use gtk4::{cairo, gdk, gio, glib};
@@ -19,7 +20,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::rc::Rc;
 use std::time::Duration;
 
-const DEFAULT_KEY: &str = "SUPER + SHIFT + F";
+/// Editors often change a file in several steps. The settings are read when it has been quiet for this long.
+const CONFIG_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -47,6 +49,10 @@ struct App {
     screens: RefCell<Vec<Rc<Screen>>>,
     monitors: gio::ListModel,
     displayable: DisplayFormats,
+    /// `None` until the settings have been read without a mistake. There is no fallback, because it could send a
+    /// picture to a site that the user didn't choose.
+    config: RefCell<Option<Config>>,
+    config_timer: RefCell<Option<glib::SourceId>>,
     /// Monitors were added or removed while the overlay was open.
     is_outdated: Cell<bool>,
     is_tracing: bool,
@@ -74,7 +80,7 @@ pub fn run(open: bool) {
     app.create_screens();
     app.connect_signals();
     app.watch_hyprland();
-    app.bind_key();
+    app.load_config();
     app.listen(listener);
     if open {
         app.open();
@@ -96,11 +102,24 @@ fn watch_file(path: std::path::PathBuf, changed: impl Fn() + 'static) {
     }
 }
 
-/// Opens the browser with a page that uploads the picture.
-fn search(jpeg: &[u8]) -> Result<(), String> {
-    let page = upload_page::create(&Engine::google(), jpeg)
-        .map_err(|error| format!("The picture can't be handed to the browser: {error}"))?;
-    browser::open_file(&page)
+/// Uploads the picture and shows the results in the browser.
+async fn search(engine: Engine, jpeg: Vec<u8>) -> Result<(), String> {
+    if !gio::NetworkMonitor::default().is_network_available() {
+        return Err("There is no internet connection. Connect and try again.".into());
+    }
+    browser::focus()?;
+    let address = match engine.upload {
+        Upload::Form(form) => {
+            let page = upload_page::create(&engine.name, &form, &jpeg)
+                .map_err(|error| format!("The picture can't be handed to the browser: {error}"))?;
+            gio::File::for_path(page).uri().into()
+        }
+        Upload::Yandex => {
+            let upload = gio::spawn_blocking(move || yandex::upload(&jpeg)).await;
+            upload.unwrap_or_else(|_| Err("The picture couldn't be uploaded.".into()))?
+        }
+    };
+    browser::open(&address)
 }
 
 impl App {
@@ -115,6 +134,8 @@ impl App {
             screens: RefCell::default(),
             monitors: display.monitors(),
             displayable: gpu_buffer::display_formats(&display),
+            config: RefCell::default(),
+            config_timer: RefCell::default(),
             is_outdated: Cell::default(),
             is_tracing: std::env::var_os("SNOOP_TRACE").is_some(),
         })
@@ -141,6 +162,41 @@ impl App {
                 }
             ),
         );
+        // A folder that doesn't exist can't be watched.
+        let _ = std::fs::create_dir_all(config::path().parent().expect("has a folder"));
+        watch_file(
+            config::path(),
+            glib::clone!(
+                #[weak(rename_to = app)]
+                self,
+                move || app.schedule_config()
+            ),
+        );
+    }
+
+    fn schedule_config(self: &Rc<Self>) {
+        let load = glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            move || {
+                app.config_timer.take();
+                app.load_config();
+            }
+        );
+        if let Some(earlier) = self.config_timer.replace(Some(glib::timeout_add_local_once(CONFIG_DELAY, load))) {
+            earlier.remove();
+        }
+    }
+
+    /// Applies the settings. After a mistake, the previous ones stay active.
+    fn load_config(&self) {
+        match config::load() {
+            Ok(config) => {
+                self.config.replace(Some(config));
+            }
+            Err(why) => notification::show_problem(&why),
+        }
+        self.bind_key();
     }
 
     fn create_screens(self: &Rc<Self>) {
@@ -223,6 +279,12 @@ impl App {
     /// The windows are mapped during the capture to save time. They are empty until then, so they aren't in the picture.
     fn open(self: &Rc<Self>) {
         let asked = glib::monotonic_time();
+        if self.config.borrow().is_none() {
+            self.load_config();
+            if self.config.borrow().is_none() {
+                return;
+            }
+        }
         self.state.set(State::Capturing);
         if self.is_outdated.get() {
             self.create_screens();
@@ -315,6 +377,7 @@ impl App {
     /// Searches for the selected part.
     fn accept(self: &Rc<Self>, screen: &Screen, selection: Selection) {
         let Some(frame) = screen.frame.take() else { return };
+        let Some(engine) = self.config.borrow().as_ref().map(|config| config.engine.clone()) else { return };
         let asked = glib::monotonic_time();
         let size = screen.monitor.geometry();
         let area = Rect::new(0.0, 0.0, f64::from(size.width()), f64::from(size.height()));
@@ -328,7 +391,11 @@ impl App {
             let picture = gio::spawn_blocking(encode).await;
             let picture = picture.unwrap_or_else(|_| Err("The selection can't be read.".into()));
             app.trace("encoded", asked);
-            match picture.and_then(|jpeg| search(&jpeg)) {
+            let result = match picture {
+                Ok(jpeg) => search(engine, jpeg).await,
+                Err(why) => Err(why),
+            };
+            match result {
                 Ok(()) => app.trace("browser started", asked),
                 Err(why) => notification::show_problem(&why),
             }
@@ -358,8 +425,10 @@ impl App {
     }
 
     fn bind_key(&self) {
-        if let Err(why) = hotkey::apply(DEFAULT_KEY) {
-            eprintln!("snoop: {why}");
+        // Without usable settings, the key still explains the problem.
+        let key = self.config.borrow().as_ref().map_or(config::DEFAULT_KEY.into(), |config| config.key.clone());
+        if let Err(why) = hotkey::apply(&key) {
+            notification::show_problem(&why);
         }
     }
 
