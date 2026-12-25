@@ -6,7 +6,7 @@ import shutil,socket,json,subprocess,time,sys,base64,tempfile,os
 from concurrent.futures import ThreadPoolExecutor
 S=os.path.abspath(sys.argv[1])
 def one(a):
-    n,port=a; prof=tempfile.mkdtemp(prefix='spyglass-firefox-'); open(prof+'/user.js','w').write(f'user_pref("marionette.port",{port});user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("browser.shell.checkDefaultBrowser",false);')
+    n,port=a; prof=tempfile.mkdtemp(prefix='snoop-firefox-'); open(prof+'/user.js','w').write(f'user_pref("marionette.port",{port});user_pref("datareporting.policy.dataSubmissionEnabled",false);user_pref("browser.shell.checkDefaultBrowser",false);')
     env=dict(os.environ,MOZ_HEADLESS_WIDTH='1300',MOZ_HEADLESS_HEIGHT='900')
     p=subprocess.Popen(['firefox','--headless','--no-remote','--marionette','-profile',prof],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
     try:
