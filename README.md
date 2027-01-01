@@ -16,15 +16,25 @@ Written in Rust with GTK 4 and gtk4-layer-shell.
 
 ## Will it run on my system?
 
-Snoop is developed and tested on Arch-based Linux (CachyOS) with Hyprland 0.57 using a Lua configuration, the Caelestia shell, Intel graphics and Firefox. **Everything else is untested.**
+Snoop is in daily use on Arch-based Linux (CachyOS) with Hyprland 0.57 using a Lua configuration, the Caelestia shell, Intel graphics and Firefox.
 
 | System | What to expect |
 |---|---|
 | Hyprland with Caelestia | Supported. The colours follow your Caelestia scheme |
-| Hyprland without Caelestia | Should work, with built-in colours |
-| Hyprland with `hyprland.conf` | Should work. You may have to [bind the key](#the-key-does-nothing) yourself |
-| Sway and other desktops with `wlr-screencopy` and layer shell | May work. You bind the key yourself, windows can't be selected by clicking, and the browser isn't brought to the front |
+| Hyprland without Caelestia | Works, with built-in colours |
+| Sway | Works. You bind the key yourself, windows can't be selected by clicking, and the browser isn't brought to the front |
+| Other desktops with `wlr-screencopy` and layer shell | May work like on Sway. Untested |
 | GNOME, KDE Plasma, X11 | No |
+
+Version 0.2.1 was also tried in virtual machines without Caelestia: installing, opening with the key, dragging a box, choosing a site and handing the picture to the browser. A stand-in took the place of the browser, so the searches themselves weren't part of it.
+
+| Distribution | Desktop | Installed from |
+|---|---|---|
+| Arch Linux | Hyprland 0.57 | Arch package |
+| openSUSE Tumbleweed | Hyprland 0.57 | Source |
+| Ubuntu 26.04 | Hyprland 0.53 with `hyprland.conf` | Source |
+| Fedora 44 | Sway | Source |
+| Debian 13 | Sway | Ready-made download |
 
 Several monitors, scaling and rotated monitors were tested with virtual monitors. Other browsers and touchscreens should work but are untested.
 
@@ -32,13 +42,26 @@ Several monitors, scaling and rotated monitors were tested with virtual monitors
 
 ## Install
 
-### 1. Dependencies
-
-On Arch:
+**Arch-based systems:** build and install a package, then continue with [Start at login](#3-start-at-login):
 
 ```sh
-sudo pacman -S --needed gtk4 gtk4-layer-shell mesa curl
+sudo pacman -S --needed base-devel git
+git clone https://github.com/Szymon-Ziecina/snoop.git
+cd snoop/packaging/arch
+makepkg -si
 ```
+
+The programs are then in `/usr/bin`, so write `snoop` wherever this page says `~/.local/bin/snoop`.
+
+The package is called `snoop-hyprland`, because `snoop` in the AUR is a different program.
+
+### 1. Dependencies
+
+| System | Command |
+|---|---|
+| Arch | `sudo pacman -S --needed gtk4 gtk4-layer-shell mesa curl` |
+| Debian 13, Ubuntu 26.04 | `sudo apt install libgtk-4-1 libgtk4-layer-shell0 libgbm1 curl` |
+| Fedora | `sudo dnf install gtk4 gtk4-layer-shell mesa-libgbm curl` |
 
 ### 2. Snoop
 
@@ -50,7 +73,14 @@ cd snoop-*-x86_64-linux
 install -Dm755 -t ~/.local/bin snoop snoop-daemon
 ```
 
-**From source,** with Rust 1.93 or newer (on Arch: `sudo pacman -S --needed base-devel git rust`):
+**From source,** with Rust 1.93 or newer. Debian 13 has an older one, so use the download there.
+
+| System | Needed to build |
+|---|---|
+| Arch | `sudo pacman -S --needed base-devel git rust` |
+| Ubuntu 26.04 | `sudo apt install git cargo pkg-config libgtk-4-dev libgtk4-layer-shell-dev libgbm-dev` |
+| Fedora | `sudo dnf install git cargo gcc gtk4-devel gtk4-layer-shell-devel mesa-libgbm-devel` |
+| openSUSE | `sudo zypper install git cargo gcc gtk4-devel gtk4-layer-shell-devel libgbm-devel` |
 
 ```sh
 git clone https://github.com/Szymon-Ziecina/snoop.git
@@ -71,11 +101,18 @@ hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/snoop daemon") end)
 hl.layer_rule({ match = { namespace = "^snoop.*$" }, no_anim = true })
 ```
 
-For `hyprland.conf` (untested):
+For older Hyprland with `hyprland.conf` (0.57 ignored this file when tested):
 
 ```ini
 exec-once = ~/.local/bin/snoop daemon
 layerrule = no_anim on, match:namespace ^snoop.*$
+```
+
+For Sway:
+
+```
+exec ~/.local/bin/snoop daemon
+bindsym Mod4+Shift+f exec ~/.local/bin/snoop
 ```
 
 To start it right away:
@@ -86,7 +123,7 @@ To start it right away:
 
 ### Update
 
-Download the new archive, or run `git pull` and `cargo build --release` in the source folder. Stop Snoop, install the new version as above, and start it again:
+With the Arch package, run `git pull` and `makepkg -si` in the same folder, then `snoop quit` and `snoop daemon`. Otherwise, download the new archive, or run `git pull` and `cargo build --release` in the source folder. Stop Snoop, install the new version as above, and start it again:
 
 ```sh
 ~/.local/bin/snoop quit
@@ -96,13 +133,14 @@ Download the new archive, or run `git pull` and `cargo build --release` in the s
 
 ### Remove
 
-Delete the lines from your Hyprland configuration, then:
+Delete the lines from your Hyprland configuration. If you installed the Arch package, run `snoop quit` and `sudo pacman -Rns snoop-hyprland`. Otherwise:
 
 ```sh
 ~/.local/bin/snoop quit
 rm ~/.local/bin/snoop ~/.local/bin/snoop-daemon
-rm -r ~/.config/snoop
 ```
+
+Your settings are in `~/.config/snoop`. Delete that folder too if you don't want to keep them.
 
 ## Use
 

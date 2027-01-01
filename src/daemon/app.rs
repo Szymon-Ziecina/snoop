@@ -115,9 +115,6 @@ fn watch_file(path: std::path::PathBuf, changed: impl Fn() + 'static) {
 
 /// Uploads the picture and shows the results in the browser.
 async fn search(engine: Engine, jpeg: Vec<u8>) -> Result<(), String> {
-    if !gio::NetworkMonitor::default().is_network_available() {
-        return Err("There is no internet connection. Connect and try again.".into());
-    }
     browser::focus()?;
     let address = match engine.upload {
         Upload::Form(form) => {
