@@ -4,6 +4,7 @@ mod animation;
 mod app;
 mod browser;
 mod capture;
+mod chooser;
 mod config;
 mod engine;
 mod frame;

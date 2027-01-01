@@ -1,4 +1,5 @@
 //! The search sites and how each of them takes a picture.
+use gtk4::glib;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -22,6 +23,19 @@ pub struct Form {
     pub encoding: Encoding,
 }
 
+impl Form {
+    /// The site's name, or `None` if the address isn't a web address.
+    pub fn host(&self) -> Option<String> {
+        // GLib accepts spaces, even in the site's name.
+        if self.address.contains(char::is_whitespace) {
+            return None;
+        }
+        let address = glib::Uri::parse(&self.address, glib::UriFlags::NONE).ok()?;
+        let is_web = ["https", "http"].contains(&address.scheme().as_str());
+        address.host().filter(|host| is_web && !host.is_empty()).map(Into::into)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Upload {
     Form(Form),
@@ -40,6 +54,11 @@ pub struct Engine {
 pub const BUILT_IN: [&str; 5] = ["google", "bing", "yandex", "saucenao", "tineye"];
 
 impl Engine {
+    /// An engine from the user's settings.
+    pub fn own(id: &str, form: Form) -> Self {
+        Self { name: id.into(), upload: Upload::Form(form) }
+    }
+
     /// Finds a built-in engine by its name in the configuration.
     pub fn built_in(id: &str) -> Option<Self> {
         let form = |name: &str, address: &str, field: &str, encoding| Self {

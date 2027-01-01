@@ -1,4 +1,5 @@
 //! Application state: one overlay window per monitor, the client's commands and the desktop's events.
+use crate::chooser::Chooser;
 use crate::config::{self, Config};
 use crate::engine::{Engine, Upload};
 use crate::frame::Frame;
@@ -61,6 +62,8 @@ struct App {
     /// picture to a site that the user didn't choose.
     config: RefCell<Option<Config>>,
     config_timer: RefCell<Option<glib::SourceId>>,
+    /// The list of search sites, while it is open.
+    chooser: RefCell<Option<Chooser>>,
     /// Monitors were added or removed while the overlay was open.
     is_outdated: Cell<bool>,
     is_tracing: bool,
@@ -144,6 +147,7 @@ impl App {
             displayable: gpu_buffer::display_formats(&display),
             config: RefCell::default(),
             config_timer: RefCell::default(),
+            chooser: RefCell::default(),
             is_outdated: Cell::default(),
             is_tracing: std::env::var_os("SNOOP_TRACE").is_some(),
         })
@@ -155,6 +159,7 @@ impl App {
             self,
             move |_, _, _, _| {
                 app.is_outdated.set(true);
+                app.cancel_choice();
                 app.cancel();
             }
         ));
@@ -271,6 +276,9 @@ impl App {
     }
 
     fn toggle(self: &Rc<Self>) {
+        if self.cancel_choice() {
+            return;
+        }
         match self.state.get() {
             State::Idle => self.open(),
             State::Capturing => {}
@@ -384,9 +392,9 @@ impl App {
     /// Searches for the selected part.
     fn accept(self: &Rc<Self>, screen: &Screen, selection: Selection) {
         let Some(frame) = screen.frame.take() else { return };
-        let Some(engine) = self.config.borrow().as_ref().map(|config| config.engine.clone()) else { return };
         let asked = glib::monotonic_time();
         let area = screen.area();
+        let monitor = screen.monitor.clone();
         self.close(CloseReason::Selected);
         let app = self.clone();
         glib::spawn_future_local(async move {
@@ -397,11 +405,47 @@ impl App {
             let picture = gio::spawn_blocking(encode).await;
             let picture = picture.unwrap_or_else(|_| Err("The selection can't be read.".into()));
             app.trace("encoded", asked);
-            let result = match picture {
-                Ok(jpeg) => search(engine, jpeg).await,
-                Err(why) => Err(why),
-            };
-            match result {
+            match picture {
+                Ok(jpeg) => app.search_or_ask(&monitor, jpeg, asked),
+                Err(why) => notification::show_problem(&why),
+            }
+        });
+    }
+
+    /// Searches with the engine from the settings. If there is none yet, the user chooses it first.
+    fn search_or_ask(self: &Rc<Self>, monitor: &gdk::Monitor, jpeg: Vec<u8>, asked: i64) {
+        let Some(config) = self.config.borrow().clone() else { return };
+        if let Some(engine) = config.engine {
+            self.start_search(engine, jpeg, asked);
+            return;
+        }
+        let app = self.clone();
+        let theme = Theme::load().unwrap_or_default();
+        let chooser = Chooser::open(monitor, &theme, &config.own_engines, move |choice| {
+            app.chooser.take();
+            let Some(choice) = choice else { return };
+            match config::save_engine(&choice) {
+                Ok(()) => app.load_config(),
+                Err(why) => notification::show_problem(&why),
+            }
+            app.start_search(choice.engine, jpeg, asked);
+        });
+        self.chooser.replace(Some(chooser));
+    }
+
+    /// Closes the list of search sites. Returns `false` if it isn't open.
+    fn cancel_choice(&self) -> bool {
+        let chooser = self.chooser.take();
+        if let Some(chooser) = &chooser {
+            chooser.cancel();
+        }
+        chooser.is_some()
+    }
+
+    fn start_search(self: &Rc<Self>, engine: Engine, jpeg: Vec<u8>, asked: i64) {
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            match search(engine, jpeg).await {
                 Ok(()) => app.trace("browser started", asked),
                 Err(why) => notification::show_problem(&why),
             }

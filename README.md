@@ -68,14 +68,14 @@ For a Lua configuration of Hyprland:
 ```lua
 hl.on("hyprland.start", function() hl.exec_cmd("~/.local/bin/snoop daemon") end)
 -- Snoop animates itself
-hl.layer_rule({ match = { namespace = "^snoop$" }, no_anim = true })
+hl.layer_rule({ match = { namespace = "^snoop.*$" }, no_anim = true })
 ```
 
 For `hyprland.conf` (untested):
 
 ```ini
 exec-once = ~/.local/bin/snoop daemon
-layerrule = no_anim on, match:namespace ^snoop$
+layerrule = no_anim on, match:namespace ^snoop.*$
 ```
 
 To start it right away:
@@ -115,7 +115,9 @@ Press **Super + Shift + F**.
 | Click where there is no window | Search the whole screen |
 | Esc, right click, or the key again | Cancel |
 
-The search starts when you let go of the mouse button. If no browser window is open, the browser starts on the current workspace.
+**The first time,** Snoop asks where to search, and remembers your answer. Choose a site from the list, or **Other…** to enter [your own](#your-own-engine). Esc cancels without searching.
+
+After that, the search starts when you let go of the mouse button. If no browser window is open, the browser starts on the current workspace.
 
 The same from a terminal or your own key binding:
 
@@ -131,7 +133,7 @@ Settings are in `~/.config/snoop/config.toml`. Create the file if you want to ch
 
 | Setting | Default | |
 |---|---|---|
-| `engine` | `"google"` | Where to search, see below |
+| `engine` | none | Where to search, see below. Without it, Snoop asks after the next selection and adds your answer to the file |
 | `key` | `"SUPER + SHIFT + F"` | `SUPER`, `CTRL`, `ALT` and `SHIFT` with a key, or a single special key such as `F12`. `"none"` if you bind it yourself |
 
 ### Search engines
@@ -148,7 +150,7 @@ These sites can change how they accept pictures at any time.
 
 ### Your own engine
 
-Any site with an upload form for pictures can work:
+Any site with an upload form for pictures can work. Choose **Other…** when Snoop asks where to search, or write it in the settings yourself:
 
 ```toml
 engine = "example"
@@ -168,7 +170,7 @@ Sites that only accept uploads from their own pages won't work.
 
 ## Privacy
 
-- Nothing is sent before you let go of the mouse button. Then only the selected part is sent, and only to the site in your settings.
+- Nothing is sent before you let go of the mouse button and, the first time, choose a site. Then only the selected part is sent, and only to the site that you chose.
 - It is sent as a JPEG picture, made smaller if it is longer than 1600 pixels.
 - Your browser does the upload, so the site sees your cookies and login there, as with any normal upload. The exception is Yandex: Snoop uploads the picture with `curl`, and the browser only opens the results.
 - To hand the picture to the browser, Snoop writes a temporary page to `$XDG_RUNTIME_DIR`, readable only by you. It is deleted after one minute, or when Snoop quits.
@@ -211,11 +213,12 @@ Only one daemon can run at a time, so stop an installed one first with `snoop qu
 | `src/daemon/capture.rs`, `gpu_buffer.rs`, `frame.rs` | Taking the picture of the screen and cutting out the selection |
 | `src/daemon/selection.rs`, `geometry.rs` | What is selected, independent of the user interface |
 | `src/daemon/overlay.rs`, `animation.rs`, `theme.rs` | Drawing, animation and colours |
+| `src/daemon/chooser.rs` | The list of search sites that is shown the first time |
 | `src/daemon/engine.rs`, `upload_page.rs`, `yandex.rs` | The search sites and how pictures get there |
 | `src/daemon/browser.rs`, `hyprland.rs`, `hotkey.rs` | The browser window, Hyprland and the key |
 | `src/daemon/config.rs`, `notification.rs` | Settings and error messages |
 
-**Adding an engine:** if the site has a normal upload form, add it to `BUILT_IN` and `Engine::built_in` in `engine.rs`.
+**Adding an engine:** if the site has a normal upload form, add it to `BUILT_IN` and `Engine::built_in` in `engine.rs`, and describe it in `describe` in `chooser.rs`.
 
 ## License
 

@@ -7,6 +7,15 @@ pub struct Theme {
     pub border: RGBA,
     /// Covers everything outside the selection.
     pub tint: RGBA,
+    /// Background of dialogs.
+    pub card: RGBA,
+    /// Background of inputs and of the row under the pointer.
+    pub selected: RGBA,
+    pub text: RGBA,
+    pub muted: RGBA,
+    /// Text on the border colour.
+    pub on_accent: RGBA,
+    pub error: RGBA,
 }
 
 const TINT_OPACITY: f32 = 0.3;
@@ -22,7 +31,17 @@ fn parse_hex(text: &str) -> Option<RGBA> {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_hex("b6c7ed", "333b4d").expect("the built-in colours are valid")
+        let colour = |digits| parse_hex(digits).expect("the built-in colours are valid");
+        Self {
+            border: colour("b6c7ed"),
+            tint: colour("333b4d").with_alpha(TINT_OPACITY),
+            card: colour("171a1f"),
+            selected: colour("23262d"),
+            text: colour("e3e5f0"),
+            muted: colour("a8abb5"),
+            on_accent: colour("304060"),
+            error: colour("fa746f"),
+        }
     }
 }
 
@@ -41,12 +60,17 @@ impl Theme {
 
     fn parse(json: &str) -> Option<Self> {
         let scheme: serde_json::Value = serde_json::from_str(json).ok()?;
-        let colour = |name: &str| scheme["colours"][name].as_str();
-        Self::from_hex(colour("primary")?, colour("secondaryContainer")?)
-    }
-
-    fn from_hex(border: &str, tint: &str) -> Option<Self> {
-        Some(Self { border: parse_hex(border)?, tint: parse_hex(tint)?.with_alpha(TINT_OPACITY) })
+        let colour = |name: &str| parse_hex(scheme["colours"][name].as_str()?);
+        Some(Self {
+            border: colour("primary")?,
+            tint: colour("secondaryContainer")?.with_alpha(TINT_OPACITY),
+            card: colour("surfaceContainer")?,
+            selected: colour("surfaceContainerHighest")?,
+            text: colour("onSurface")?,
+            muted: colour("onSurfaceVariant")?,
+            on_accent: colour("onPrimary")?,
+            error: colour("error")?,
+        })
     }
 }
 
@@ -56,7 +80,10 @@ mod tests {
 
     #[test]
     fn reads_the_scheme() {
-        let theme = Theme::parse(r#"{"colours":{"primary":"ff0000","secondaryContainer":"0000ff"}}"#).unwrap();
+        let json = r#"{"colours":{"primary":"ff0000","secondaryContainer":"0000ff","surfaceContainer":"000000",
+            "surfaceContainerHighest":"222222","onSurface":"ffffff","onSurfaceVariant":"808080","onPrimary":"00ff00",
+            "error":"ff0000"}}"#;
+        let theme = Theme::parse(json).unwrap();
         assert_eq!(theme.border, RGBA::new(1.0, 0.0, 0.0, 1.0));
         assert_eq!(theme.tint, RGBA::new(0.0, 0.0, 1.0, TINT_OPACITY));
     }
