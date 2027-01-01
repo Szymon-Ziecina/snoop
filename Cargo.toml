@@ -1,6 +1,6 @@
 [package]
 name = "snoop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Select a part of the screen and look it up with a reverse image search"
