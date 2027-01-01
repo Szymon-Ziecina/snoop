@@ -1,0 +1,43 @@
+# Maintainer: Szymon-Ziecina <https://github.com/Szymon-Ziecina>
+
+pkgname=snoop-hyprland
+_name=snoop
+pkgver=0.2.1
+pkgrel=1
+pkgdesc="Select a part of the screen and look it up with a reverse image search"
+arch=("x86_64")
+url="https://github.com/Szymon-Ziecina/$_name"
+license=("MIT")
+depends=(cairo libgcc gdk-pixbuf2 glib2 glibc graphene gtk4 gtk4-layer-shell mesa)
+makedepends=("cargo")
+optdepends=("curl: Yandex image search")
+conflicts=("snoop")
+source=("$_name-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=("cc35ac6248f839a10e6482cbe05b19ec25ca4795b07b137959793d06b52b1ed8")
+
+prepare() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_name-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$_name-$pkgver"
+  install -Dm755 -t "$pkgdir/usr/bin" "target/release/$_name" "target/release/$_name-daemon"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md
+}
